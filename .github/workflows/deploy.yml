@@ -1,0 +1,155 @@
+name: Build and Deploy MyApp
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install express
+
+      - name: Run unit tests
+        run: node --test
+
+  deploy-target:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install express
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          echo "${{ secrets.TARGET_HOST }} ssh-ed25519 ${{ secrets.TARGET_HOSTKEY }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: Deploy to target VM (systemd service)
+        env:
+          SSH_HOST: ${{ secrets.TARGET_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          SSH="ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 ${SSH_USER}@${SSH_HOST}"
+
+          # Install Node.js 24 on target if missing, prepare directory
+          $SSH bash <<'ENDSSH'
+          if ! command -v node &> /dev/null; then
+            curl -fsSL https://deb.nodesource.com/setup_24.x -o nodesource_setup.sh
+            sudo -E bash nodesource_setup.sh
+            sudo apt-get install -y nodejs
+          fi
+          sudo mkdir -p /opt/myapp
+          sudo chown $USER:$USER /opt/myapp
+          ENDSSH
+
+          # Copy app + node_modules
+          scp -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 index.js ${SSH_USER}@${SSH_HOST}:/opt/myapp/
+          scp -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 -r node_modules ${SSH_USER}@${SSH_HOST}:/opt/myapp/
+
+          # Create + start systemd service
+          $SSH bash <<'ENDSSH'
+          sudo tee /etc/systemd/system/myapp.service > /dev/null <<'SERVICE'
+          [Unit]
+          Description=MyApp Node.js Service
+          After=network.target
+
+          [Service]
+          Type=simple
+          WorkingDirectory=/opt/myapp
+          ExecStart=/usr/bin/node /opt/myapp/index.js
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+          SERVICE
+          sudo systemctl daemon-reload
+          sudo systemctl enable myapp
+          sudo systemctl restart myapp
+          sudo systemctl status myapp --no-pager
+          ENDSSH
+
+  deploy-docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: npm install express
+
+      - name: Build Docker image
+        run: docker build -t myapp:latest .
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+      - name: Deploy to docker VM
+        env:
+          SSH_HOST: ${{ secrets.DOCKER_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          docker save myapp:latest | ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 ${SSH_USER}@${SSH_HOST} "sudo docker load"
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 ${SSH_USER}@${SSH_HOST} bash <<'ENDSSH'
+          sudo docker stop myapp 2>/dev/null || true
+          sudo docker rm myapp 2>/dev/null || true
+          sudo docker run -d --name myapp --restart unless-stopped -p 4444:4444 myapp:latest
+          sudo docker ps | grep myapp
+          ENDSSH
+
+  deploy-kubernetes:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: npm install express
+
+      - name: Build Docker image
+        run: docker build -t myapp:latest .
+
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+      - name: Deploy to kubernetes
+        env:
+          SSH_HOST: ${{ secrets.KUBERNETES_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          docker save myapp:latest | ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 ${SSH_USER}@${SSH_HOST} "sudo ctr -n k8s.io images import -"
+          scp -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 k8s-myapp.yaml ${SSH_USER}@${SSH_HOST}:/tmp/k8s-myapp.yaml
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 ${SSH_USER}@${SSH_HOST} bash <<'ENDSSH'
+          kubectl delete pod myapp --ignore-not-found
+          kubectl apply -f /tmp/k8s-myapp.yaml
+          kubectl wait --for=condition=Ready pod/myapp --timeout=120s
+          kubectl get pods
+          ENDSSH
